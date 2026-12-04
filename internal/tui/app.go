@@ -98,12 +98,18 @@ const (
 )
 
 func NewApp(cfg *config.Config) (*App, error) {
-	// If sixel will be the preview renderer, learn the real terminal cell
-	// size before the TUI takes over the terminal. Must happen before
-	// screen.Init(): once tcell's input loop is reading the TTY it would steal
-	// the "CSI 16 t" response. Config cell_width/cell_height override this.
+	// Resolve the preview renderer before the TUI takes over the terminal: the
+	// capability probe writes escape queries and reads their replies from
+	// stdin, which tcell's input loop would otherwise consume. The renderer
+	// also decides whether the cell-pixel query ("CSI 16 t") is worth a
+	// startup round-trip.
+	renderer := preview.Detect(&cfg.Preview)
+
 	var cellW, cellH int
-	if preview.UsesSixel(&cfg.Preview) && (cfg.Preview.CellWidth <= 0 || cfg.Preview.CellHeight <= 0) {
+	if (renderer == preview.RendererSixel || renderer == preview.RendererKitty) && (cfg.Preview.CellWidth <= 0 || cfg.Preview.CellHeight <= 0) {
+		// kitty (like kitten icat) renders cells on the terminal's real cell
+		// pixels; query them so sizing is consistent across kitty-compatible
+		// terminals instead of assuming an 8x16 default.
 		cellW, cellH = preview.QueryCellSize()
 	}
 
@@ -119,7 +125,7 @@ func NewApp(cfg *config.Config) (*App, error) {
 	screen.SetCursorStyle(tcell.CursorStyleSteadyBar)
 
 	model := NewModel(cfg)
-	prv, err := preview.NewManager(screen, &cfg.Preview, cellW, cellH)
+	prv, err := preview.NewManager(screen, &cfg.Preview, renderer, cellW, cellH)
 	if err != nil {
 		return nil, err
 	}
@@ -207,12 +213,6 @@ func (a *App) handleEvents() {
 			if b, ok := ev.Data().(*preview.SixelBurst); ok {
 				if a.preview != nil {
 					a.preview.FlushSixel(b)
-				}
-				continue
-			}
-			if b, ok := ev.Data().(*preview.ItermBurst); ok {
-				if a.preview != nil {
-					a.preview.FlushIterm(b)
 				}
 				continue
 			}

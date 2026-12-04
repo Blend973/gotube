@@ -37,7 +37,13 @@ type MPVConfig struct {
 
 type PreviewConfig struct {
 	// Renderer override. Valid values: "auto", "kitty", "sixel",
-	// "ueberzugpp", "imgcat", "none". Empty string means auto-detect.
+	// "ueberzugpp", "none". Empty string means auto-detect. Auto-detection
+	// asks the terminal which protocols it supports (XTGETTCAP, the kitty a=q
+	// query and DA1) and trusts only those answers; TERM and TERM_PROGRAM are
+	// not used to infer capabilities. When several protocols are advertised,
+	// the highest-ranked one wins: kitty, then sixel, then ueberzugpp if
+	// installed. An explicit value is honoured even when detection reports no
+	// support, which is useful behind tmux or screen.
 	Renderer string `json:"renderer"`
 
 	// Enabled controls whether the thumbnail preview pane appears.

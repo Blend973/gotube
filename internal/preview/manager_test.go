@@ -2,9 +2,8 @@ package preview
 
 import (
 	"bytes"
-	"context"
-	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,40 +114,6 @@ func (f *fakeTty) Read(p []byte) (int, error)            { return 0, nil }
 func (f *fakeTty) Write(p []byte) (int, error)           { return f.buf.Write(p) }
 func (f *fakeTty) Close() error                          { return nil }
 
-// TestRunKittyAsyncTimeout verifies that a stalled kitten process is killed
-// after the hard timeout instead of blocking forever (the root cause of the
-// freeze: `cmd.Run()` on the main thread with no timeout).
-func TestRunKittyAsyncTimeout(t *testing.T) {
-	m := &Manager{}
-	start := time.Now()
-	_, err := m.runKittyAsync("sh", []string{"-c", "exec sleep 30"})
-	elapsed := time.Since(start)
-
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err = %v, want context deadline exceeded", err)
-	}
-	// Give the timeout a generous ceiling: it must be nowhere near the
-	// 30s sleep, proving the process was killed rather than waited on.
-	if elapsed > 10*time.Second {
-		t.Fatalf("runKittyAsync took %v, timeout clearly not enforced", elapsed)
-	}
-	if elapsed < 2*time.Second {
-		t.Fatalf("runKittyAsync returned after %v, before the 2s timeout", elapsed)
-	}
-}
-
-// TestRunKittyAsyncSuccess verifies the happy path still returns output.
-func TestRunKittyAsyncSuccess(t *testing.T) {
-	m := &Manager{}
-	out, err := m.runKittyAsync("sh", []string{"-c", "printf 'abc'"})
-	if err != nil {
-		t.Fatalf("runKittyAsync error: %v", err)
-	}
-	if string(out) != "abc" {
-		t.Fatalf("out = %q, want %q", out, "abc")
-	}
-}
-
 // TestFlushKittyWrites verifies a current-generation burst is written as a
 // single ordered sequence (cursor prefix then payload).
 func TestFlushKittyWrites(t *testing.T) {
@@ -159,14 +124,39 @@ func TestFlushKittyWrites(t *testing.T) {
 		CursorPrefix: []byte("\x1b[1;1H"),
 		Payload:      []byte("\x1b_G...\x1b\\"),
 	})
-	want := "\x1b[1;1H\x1b_G...\x1b\\"
+	want := "\x1b7\x1b[1;1H\x1b_G...\x1b\\\x1b8"
 	if f.buf.String() != want {
 		t.Fatalf("tty write = %q, want %q", f.buf.String(), want)
 	}
 }
 
+// TestFlushKittyPreservesCursor verifies the burst is wrapped in DECSC/DECRC
+// (ESC 7 / ESC 8) so tcell's cursor tracking is undisturbed, and that the
+// cursor prefix and payload are emitted in order inside the wrapper.
+func TestFlushKittyPreservesCursor(t *testing.T) {
+	f := &fakeTty{}
+	m := &Manager{tty: f, sequence: 3}
+	m.FlushKitty(&KittyBurst{
+		Gen:          3,
+		CursorPrefix: []byte("\x1b[5;7H"),
+		Payload:      []byte("\x1b_GC=1\x1b\\"),
+	})
+	got := f.buf.String()
+	if !strings.HasPrefix(got, "\x1b7") {
+		t.Fatalf("burst does not start with cursor save: %q", got)
+	}
+	if !strings.HasSuffix(got, "\x1b8") {
+		t.Fatalf("burst does not end with cursor restore: %q", got)
+	}
+	inner := got[len("\x1b7") : len(got)-len("\x1b8")]
+	want := "\x1b[5;7H\x1b_GC=1\x1b\\"
+	if inner != want {
+		t.Fatalf("inner sequence = %q, want %q", inner, want)
+	}
+}
+
 // TestFlushKittyDropsStale verifies bursts from an older generation (region
-// cleared or selection moved while kitten was rendering) are discarded.
+// cleared or selection moved while the image was being encoded) are discarded.
 func TestFlushKittyDropsStale(t *testing.T) {
 	f := &fakeTty{}
 	m := &Manager{tty: f, sequence: 9}
@@ -175,8 +165,8 @@ func TestFlushKittyDropsStale(t *testing.T) {
 		t.Fatalf("stale burst was written: %q", f.buf.String())
 	}
 
-	// Closed managers must also drop bursts (app quit while kitten was
-	// rendering).
+	// Closed managers must also drop bursts (app quit while the image was
+	// being encoded).
 	f2 := &fakeTty{}
 	m2 := &Manager{tty: f2, sequence: 9, closed: true}
 	m2.FlushKitty(&KittyBurst{Gen: 9, Payload: []byte("late")})

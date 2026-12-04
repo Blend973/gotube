@@ -5,7 +5,6 @@ import (
 	"image"
 	"image/color"
 	"image/png"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -124,25 +123,6 @@ func TestGotoPrefix(t *testing.T) {
 	}
 }
 
-// TestHasSixelSupport serves as a regression guard for the TERM-based
-// detection: known sixel-capable terminals must be recognized.
-func TestHasSixelSupport(t *testing.T) {
-	cases := []struct {
-		term string
-		want bool
-	}{
-		{"foot", true},
-		{"xterm-256color", false}, // plain xterm is not necessarily sixel-enabled
-		{"", false},
-	}
-	for _, tc := range cases {
-		t.Setenv("TERM", tc.term)
-		if got := hasSixelSupport(); got != tc.want {
-			t.Errorf("TERM=%q hasSixelSupport = %v, want %v", tc.term, got, tc.want)
-		}
-	}
-}
-
 // TestResolveCellPixels verifies the cell-pixel resolution priority used to
 // size sixel images: explicit config > detected terminal value > 8x16 default.
 func TestResolveCellPixels(t *testing.T) {
@@ -201,18 +181,25 @@ func TestParseCellSizeReport(t *testing.T) {
 // pipes: a fake terminal reads the "CSI 16 t" request and answers with a cell
 // size report, which queryCellSizeReport should parse into cell dimensions.
 func TestQueryCellSizeReport(t *testing.T) {
-	toTermR, toTermW := io.Pipe()     // app writes query → fake terminal reads
-	fromTermR, fromTermW := io.Pipe() // fake terminal writes report → app reads
+	toTermR, toTermW, err := os.Pipe() // app writes query → fake terminal reads
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer toTermR.Close()
+	defer toTermW.Close()
+	fromTermR, fromTermW, err := os.Pipe() // fake terminal writes report → app reads
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fromTermR.Close()
+	defer fromTermW.Close()
 
 	go func() {
-		defer fromTermW.Close()
 		buf := make([]byte, 8)
 		if _, err := toTermR.Read(buf); err != nil {
 			return
 		}
-		if _, err := fromTermW.Write([]byte("\x1b[6;21;10t")); err != nil {
-			return
-		}
+		_, _ = fromTermW.Write([]byte("\x1b[6;21;10t"))
 	}()
 
 	w, h := queryCellSizeReport(fromTermR, toTermW, 2*time.Second)
@@ -224,27 +211,30 @@ func TestQueryCellSizeReport(t *testing.T) {
 // TestQueryCellSizeReportTimeout verifies a terminal that never answers causes
 // a timed-out (0,0) result rather than a hang.
 func TestQueryCellSizeReportTimeout(t *testing.T) {
-	r, pw := io.Pipe() // reader that never receives
+	r, pw, err := os.Pipe() // reader that never receives
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer pw.Close()
 	var w bytes.Buffer // writes never block
 	cw, ch := queryCellSizeReport(r, &w, 50*time.Millisecond)
-	pw.Close() // unblock the internal reader goroutine
 	if cw != 0 || ch != 0 {
 		t.Fatalf("timeout should yield 0x0, got %dx%d", cw, ch)
 	}
 }
 
-// TestUsesSixel verifies the TUI only spends a cell-size query round-trip when
-// the sixel renderer is actually selected.
-func TestUsesSixel(t *testing.T) {
+// TestDetectSelectsExplicitRenderer verifies an explicit override wins over
+// capability detection.
+func TestDetectSelectsExplicitRenderer(t *testing.T) {
 	t.Setenv("IMAGE_RENDERER", "sixel")
-	if !UsesSixel(nil) {
-		t.Fatalf("IMAGE_RENDERER=sixel should select the sixel renderer")
+	if kind := Detect(nil); kind != RendererSixel {
+		t.Fatalf("IMAGE_RENDERER=sixel -> kind %q, want sixel", kind)
 	}
 
 	t.Setenv("IMAGE_RENDERER", "kitty")
-	t.Setenv("KITTY_WINDOW_ID", "1")
-	if UsesSixel(nil) {
-		t.Fatalf("cat detected kitty should not select sixel")
+	if kind := Detect(nil); kind != RendererKitty {
+		t.Fatalf("IMAGE_RENDERER=kitty -> kind %q, want kitty", kind)
 	}
 }
 
@@ -510,5 +500,3 @@ func TestSixelPayloadCacheHit(t *testing.T) {
 		t.Fatalf("cache-hit burst gen = %d, want 3", burst.Gen)
 	}
 }
-
-

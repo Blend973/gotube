@@ -1,7 +1,6 @@
 package preview
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"hash/crc32"
@@ -21,18 +20,15 @@ import (
 	"github.com/user/gotube/internal/config"
 )
 
-// Timeouts and retry policy for the Kitty renderer. These exist because the
-// app previously ran `kitten icat` synchronously on the main event loop: when
+// Timeouts and retry policy for the in-process renderers. The kitty renderer
+// previously ran `kitten icat` synchronously on the main event loop: when
 // Kitty's shared-memory IPC stalled, `cmd.Run()` blocked forever and the TUI
-// froze (issue: gotube freeze/hang in Kitty terminal).
+// froze. Kitty graphics are now encoded natively (kitty.go), so there is no
+// subprocess to stall; the retry window remains to avoid re-encoding a
+// pathological image on every frame.
 const (
-	// kittyTimeout is the hard deadline for any kitten/icat subprocess. If the
-	// process stalls we kill it and skip the thumbnail for that frame instead
-	// of hanging the UI.
-	kittyTimeout = 2 * time.Second
-
-	// kittyRetryWait is how long the renderer stays marked as failed after a
-	// kitten error, so a wedged process isn't re-spawned on every frame while
+	// kittyRetryWait is how long the renderer stays marked as failed after an
+	// encode error, so a broken image isn't re-encoded on every frame while
 	// the user scrolls.
 	kittyRetryWait = 10 * time.Second
 )
@@ -42,7 +38,6 @@ type RendererKind string
 const (
 	RendererNone     RendererKind = ""
 	RendererKitty    RendererKind = "kitty"
-	RendererIterm    RendererKind = "imgcat"
 	RendererUeberzug RendererKind = "ueberzugpp"
 	RendererSixel    RendererKind = "sixel"
 )
@@ -64,8 +59,9 @@ type Item struct {
 // escape sequence can never interleave with tcell's own output during Show().
 type KittyBurst struct {
 	Gen          uint64 // manager sequence at spawn time; stale bursts are dropped
+	ImageID      uint32 // kitty image id carried by this burst
 	CursorPrefix []byte // cursor-positioning escape (may be nil)
-	Payload      []byte // complete stdout of the kitten process
+	Payload      []byte // complete APC graphics sequence
 }
 
 type Manager struct {
@@ -86,16 +82,21 @@ type Manager struct {
 	inflight map[string]struct{}
 	closed   bool
 
-	kittyCmd string
 	ueberzug *ueberzugSession
 	refresh  func()
 
-	// Kitty renderer state (issue: gotube freeze/hang in Kitty terminal).
-	// ttyMu serializes all raw TTY writes made by the preview manager so two
-	// background renderers can never interleave their escape sequences.
+	// Kitty renderer state. ttyMu serializes all raw TTY writes made by the
+	// preview manager so two background renderers can never interleave their
+	// escape sequences.
 	ttyMu          sync.Mutex
-	kittyInFlight  bool      // true while a kitten process is running
-	kittyFailUntil time.Time // grace period after a kitten failure
+	kittyInFlight  bool      // true while a kitty encode is running
+	kittyFailUntil time.Time // grace period after an encode failure
+
+	// kittyImageID is the id assigned to the next image; kittyPlacedID is the
+	// id currently on screen (deleted when the region is cleared or the next
+	// image replaces it). Both are only meaningful for the kitty renderer.
+	kittyImageID  uint32
+	kittyPlacedID uint32
 
 	// Sixel renderer state. Failure grace period mirrors the kitty fields; the
 	// pipeline runs on a background goroutine (sixel.go).
@@ -105,7 +106,7 @@ type Manager struct {
 	// item decodes at a time). The pipeline bounds to at most one decoder
 	// at a time; encodes run in the same goroutine after decode.
 	sixelDecoding bool
-	sixelDither bool // from config.Preview.SixelDither
+	sixelDither   bool // from config.Preview.SixelDither
 
 	// sixelCancel cancels the in-flight sixel en/decode pipeline when the
 	// selection changes, so a stale pipeline stops burning CPU immediately
@@ -126,12 +127,6 @@ type Manager struct {
 	// in the unchanged-item dedup (issue: images missing on fast selection).
 	pendingRender bool
 
-	// iTerm2 renderer state. Also async now (iterm.go); same shape so the
-	// whole preview subsystem holds one invariant: no renderer may block the
-	// event loop.
-	itermInFlight  bool
-	itermFailUntil time.Time
-
 	// cellW/cellH are the assumed terminal cell pixel dimensions used to size
 	// a sixel image from a cell-based rect (config cell_width/cell_height).
 	// Defaults are 8x16 (see resolveCellPixels).
@@ -142,7 +137,7 @@ type Manager struct {
 	prefetchCancel context.CancelFunc
 }
 
-func NewManager(screen tcell.Screen, cfg *config.PreviewConfig, detectedCellW, detectedCellH int) (*Manager, error) {
+func NewManager(screen tcell.Screen, cfg *config.PreviewConfig, renderer RendererKind, detectedCellW, detectedCellH int) (*Manager, error) {
 	// Resolve cache directory: config override > default.
 	cacheDir := previewCacheDir()
 	if cfg != nil && cfg.CacheDir != "" {
@@ -163,8 +158,8 @@ func NewManager(screen tcell.Screen, cfg *config.PreviewConfig, detectedCellW, d
 		}, nil
 	}
 
-	// Determine renderer: config renderer > env var > auto-detect.
-	renderer := chooseRenderer(cfg)
+	// The renderer was resolved by Detect before tcell took over the terminal,
+	// because that is the only point at which the capability probe can run.
 	cellW, cellH := resolveCellPixels(cfg, detectedCellW, detectedCellH)
 	m := &Manager{
 		screen:     screen,
@@ -181,8 +176,6 @@ func NewManager(screen tcell.Screen, cfg *config.PreviewConfig, detectedCellW, d
 	}
 
 	switch m.renderer {
-	case RendererKitty:
-		m.kittyCmd = chooseKittyCommand()
 	case RendererUeberzug:
 		sess, err := newUeberzugSession()
 		if err != nil {
@@ -303,7 +296,6 @@ func (m *Manager) Update(item Item, rect Rect) {
 	// user navigates (issue: images missing on fast selection).
 	forceRender := m.pendingRender
 	m.pendingRender = false
-	seq := m.sequence
 	if !changedItem && !changedRect && fileExists(path) && !forceRender {
 		m.mu.Unlock()
 		return
@@ -311,7 +303,7 @@ func (m *Manager) Update(item Item, rect Rect) {
 	m.itemKey = key
 	m.itemPath = path
 	m.sequence++
-	seq = m.sequence
+	seq := m.sequence
 	if m.activeCancel != nil {
 		m.activeCancel()
 		m.activeCancel = nil
@@ -507,8 +499,6 @@ func (m *Manager) renderCached(path string, rect Rect) {
 	switch renderer {
 	case RendererKitty:
 		m.renderKitty(path, m.imageRect(rect))
-	case RendererIterm:
-		m.renderIterm(path, m.imageRect(rect))
 	case RendererUeberzug:
 		m.renderUeberzug(path, m.imageRect(rect))
 	case RendererSixel:
@@ -523,40 +513,35 @@ func (m *Manager) renderKitty(path string, rect Rect) {
 		return
 	}
 	// During the failure grace period, skip rendering entirely instead of
-	// stacking another doomed kitten process per frame (issue: freeze/hang).
+	// re-encoding a pathological image on every frame.
 	if time.Now().Before(m.kittyFailUntil) {
 		m.mu.Unlock()
 		return
 	}
-	// Coalesce: only one kitten render may be in flight. Rapid scrolling
-	// otherwise spawns a subprocess per frame and floods the event queue
-	// with refresh events. The dropped render is recorded so Update() can
-	// force a re-render once the gate clears (issue: images missing on fast
-	// selection).
+	// Coalesce: only one kitty encode may be in flight. Rapid scrolling
+	// otherwise decodes and encodes an image per frame and floods the event
+	// queue with refresh events. The dropped render is recorded so Update()
+	// can force a re-render once the gate clears.
 	if m.kittyInFlight {
 		m.pendingRender = true
 		m.mu.Unlock()
 		return
 	}
-	if m.kittyCmd == "" {
-		m.mu.Unlock()
-		return
-	}
 	m.kittyInFlight = true
 	gen := m.sequence
-	kittyCmd := m.kittyCmd
-	refresh := m.refresh
+	cellW, cellH := m.cellW, m.cellH
+	m.kittyImageID++
+	imageID := m.kittyImageID
+	deleteID := m.kittyPlacedID
 	m.mu.Unlock()
 
-	// Kick the actual rendering into the background. render() never waits on
-	// kitten, so keyboard input keeps flowing even if the process stalls.
-	go m.renderKittyAsync(path, rect, gen, kittyCmd, refresh)
+	go m.renderKittyAsync(path, rect, gen, imageID, deleteID, cellW, cellH)
 }
 
-// renderKittyAsync runs kitten icat off the main thread, then hands the
-// finished output to the event loop via a KittyBurst so it can be flushed
-// without racing tcell.
-func (m *Manager) renderKittyAsync(path string, rect Rect, gen uint64, kittyCmd string, refresh func()) {
+// renderKittyAsync decodes, fits the thumbnail to the rect, and emits raw
+// kitty graphics off the main thread, then hands the finished APC sequence to
+// the event loop via a KittyBurst so it can be flushed without racing tcell.
+func (m *Manager) renderKittyAsync(path string, rect Rect, gen uint64, imageID, deleteID uint32, cellW, cellH int) {
 	// Always clear the in-flight flag so later frames can retry.
 	defer func() {
 		m.mu.Lock()
@@ -564,39 +549,56 @@ func (m *Manager) renderKittyAsync(path string, rect Rect, gen uint64, kittyCmd 
 		m.mu.Unlock()
 	}()
 
-	args := []string{
-		"icat",
-		"--clear",
-		// stream mode embeds the image in the escape-sequence stream instead
-		// of Kitty's shared-memory IPC, which is the main stall source for
-		// --transfer-mode=memory (issue: freeze/hang). Slightly more bytes
-		// through the pty, but it cannot deadlock on IPC.
-		"--transfer-mode=stream",
-		"--unicode-placeholder",
-		"--stdin=no",
-		// Use absolute screen coordinates matching ueberzugpp's positioning.
-		// @XxY is the top-left cell position on the terminal grid; the old
-		// @0x0 hardcoded the image at (0,0), overlapping the header.
-		fmt.Sprintf("--place=%dx%d@%dx%d", rect.W, rect.H, rect.X, rect.Y),
-		path,
+	img, err := decodeImage(context.Background(), path)
+	if err == nil {
+		// Scale down to fit the cell rectangle, preserving aspect ratio
+		// (kitten icat --place semantics: no upscaling). The kitty placement
+		// below then occupies exactly the image's own cell size instead of
+		// stretching it across the whole rectangle.
+		img = fitImage(img, rect.W*cellW, rect.H*cellH)
 	}
-	if kittyCmd == "icat" {
-		args = args[1:]
-	}
-
-	out, err := m.runKittyAsync(kittyCmd, args)
 	if err != nil {
-		// Timeout or a missing/misbehaving kitten: mark the renderer as
-		// temporarily failed and skip this frame. Silently, so the terminal
-		// isn't polluted while the TUI is live.
-		m.mu.Lock()
-		m.kittyFailUntil = time.Now().Add(kittyRetryWait)
-		m.mu.Unlock()
+		m.markKittyFailed()
 		return
 	}
 
-	// The selection may have moved while kitten was running. If so, discard
-	// the image and kick a redraw so the current selection gets rendered.
+	// kitten icat (`--unicode-placeholder --place`, matching git HEAD): scale
+	// once sharply to fit (Lanczos, no upscale), then send `c=width_cells,
+	// r=height_cells`. This renders the image `cellsW x cellsH` cells — the
+	// full preview size — sharply, not smaller/natural, not stretched.
+	cw := cellW
+	if cw < 1 {
+		cw = 1
+	}
+	ch := cellH
+	if ch < 1 {
+		ch = 1
+	}
+	b := img.Bounds()
+	cellsW := (b.Dx() + cw - 1) / cw
+	if cellsW < 1 {
+		cellsW = 1
+	}
+	if cellsW > rect.W {
+		cellsW = rect.W
+	}
+	cellsH := (b.Dy() + ch - 1) / ch
+	if cellsH < 1 {
+		cellsH = 1
+	}
+	if cellsH > rect.H {
+		cellsH = rect.H
+	}
+
+	// f=100 PNG + single Lanczos fit + `c=cellsW,r=cellsH` + C=1 (kitten icat).
+	payload, err := encodeKittyGraphics(img, cellsW, cellsH, imageID, deleteID)
+	if err != nil {
+		m.markKittyFailed()
+		return
+	}
+
+	// The selection may have moved while the image was encoding. If so,
+	// discard it and kick a redraw so the current selection gets rendered.
 	m.mu.Lock()
 	if m.closed || m.sequence != gen || m.itemPath != path || m.imageRect(m.region) != rect {
 		if !m.closed {
@@ -609,11 +611,16 @@ func (m *Manager) renderKittyAsync(path string, rect Rect, gen uint64, kittyCmd 
 		}
 		return
 	}
+	// Place at the rect's top-left, horizontally centered within it
+	// (kitten icat --place --align=center); C=1 keeps the cursor put.
+	posX := rect.X + (rect.W-cellsW)/2
+	if posX < rect.X {
+		posX = rect.X
+	}
+	prefix := m.gotoPrefix(Rect{X: posX, Y: rect.Y})
 	m.mu.Unlock()
 
-	// Build the burst: image payload only. The cursor-prefix approach is
-	// unnecessary now that --place uses absolute screen coordinates.
-	burst := &KittyBurst{Gen: gen, Payload: out}
+	burst := &KittyBurst{Gen: gen, ImageID: imageID, CursorPrefix: prefix, Payload: payload}
 
 	m.mu.Lock()
 	screen := m.screen
@@ -633,42 +640,12 @@ func (m *Manager) renderKittyAsync(path string, rect Rect, gen uint64, kittyCmd 
 	}
 }
 
-// runKittyAsync runs a kitten/icat subprocess with a hard timeout and returns
-// its stdout. It never blocks the caller beyond the timeout: if the process
-// stalls, the context fires, the process is killed, and the error is returned
-// so the caller can skip the frame instead of hanging the UI (issue: gotube
-// freeze in Kitty terminal).
-func (m *Manager) runKittyAsync(kittyCmd string, args []string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), kittyTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, kittyCmd, args...)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = io.Discard // keep kitten's complaints off the terminal
-	cmd.Stdin = nil
-
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Run()
-	}()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			return nil, err
-		}
-	case <-ctx.Done():
-		// Hard timeout. exec.CommandContext kills the process when the
-		// context expires (SIGKILL cannot be ignored), so draining the
-		// runner goroutine here is prompt. We deliberately don't touch
-		// cmd.Process ourselves: it isn't safe to access concurrently
-		// with cmd.Run(), and CommandContext handles the kill.
-		<-done
-		return nil, ctx.Err()
-	}
-
-	return buf.Bytes(), nil
+// markKittyFailed enters the failure grace period so a pathological image
+// isn't re-encoded on every frame while the user scrolls.
+func (m *Manager) markKittyFailed() {
+	m.mu.Lock()
+	m.kittyFailUntil = time.Now().Add(kittyRetryWait)
+	m.mu.Unlock()
 }
 
 // FlushKitty emits a completed kitty graphics burst to the TTY. It must be
@@ -683,6 +660,9 @@ func (m *Manager) FlushKitty(b *KittyBurst) {
 	m.mu.Lock()
 	closed := m.closed
 	stale := m.sequence != b.Gen
+	if !closed && !stale && b.ImageID != 0 {
+		m.kittyPlacedID = b.ImageID
+	}
 	m.mu.Unlock()
 	if closed || stale {
 		return
@@ -693,29 +673,43 @@ func (m *Manager) FlushKitty(b *KittyBurst) {
 	if m.tty == nil {
 		return
 	}
+	// Positioning must not disturb tcell's own cursor tracking. The cursor
+	// prefix moves the cursor to the image origin for the kitty placement,
+	// so wrap the whole burst in DECSC/DECRC (ESC 7 / ESC 8): the cursor
+	// returns to exactly where tcell left it. C=1 in the kitty command
+	// keeps kitty itself from moving the cursor after placement. Everything
+	// goes out in one serialized write sequence under ttyMu so it can never
+	// interleave with tcell's Show() output or a sixel burst.
+	_, _ = io.WriteString(m.tty, "\x1b7")
 	if len(b.CursorPrefix) > 0 {
 		_, _ = m.tty.Write(b.CursorPrefix)
 	}
 	if len(b.Payload) > 0 {
 		_, _ = m.tty.Write(b.Payload)
 	}
+	_, _ = io.WriteString(m.tty, "\x1b8")
 }
 
-// clearKittyGraphics sends the Kitty graphics "delete all" escape sequence
-// directly to the TTY. It is a tiny synchronous write with no subprocess, so
-// it can never stall on IPC the way `kitten icat --clear` could. It is used
-// to reset Kitty's graphics state before clearing the region and before
-// handing the terminal to mpv (issue: missing kitty graphics cleanup).
+// clearKittyGraphics deletes the image gotube placed (by id, so images owned
+// by other applications are untouched). It is a tiny synchronous write with no
+// subprocess, so it can never stall on IPC the way `kitten icat --clear` could.
+// It is used to reset kitty's graphics state before clearing the region and
+// before handing the terminal to mpv.
 func (m *Manager) clearKittyGraphics() {
 	m.ttyMu.Lock()
 	defer m.ttyMu.Unlock()
 	if m.tty == nil {
 		return
 	}
-	// ESC _ G a=d ESC \ → delete all graphics placements (Kitty graphics
-	// protocol spec: https://sw.kovidgoyal.net/kitty/graphics-protocol/).
-	const deleteAll = "\x1b_Ga=d\x1b\\"
-	_, _ = io.WriteString(m.tty, deleteAll)
+	id := m.kittyPlacedID
+	m.kittyPlacedID = 0
+	if payload := deleteKittyImage(id); payload != nil {
+		_, _ = m.tty.Write(payload)
+		return
+	}
+	// No image id was recorded (for example the renderer was forced after a
+	// failed detection); fall back to deleting all placements.
+	_, _ = io.WriteString(m.tty, "\x1b_Ga=d\x1b\\")
 }
 
 func (m *Manager) clearRegion(rect Rect) {
@@ -797,8 +791,8 @@ func (m *Manager) setRegionLocked(rect Rect) {
 		return
 	}
 	// LockRegion only makes sense for renderers whose images live in cell
-	// content (ueberzug/iterm). Kitty and sixel images are graphics overlays,
-	// so locking the region buys nothing and can fight tcell's own redraws
+	// content (ueberzug). Kitty and sixel images are graphics overlays, so
+	// locking the region buys nothing and can fight tcell's own redraws
 	// (issue: LockRegion ineffective for kitty graphics).
 	lockable := m.renderer != RendererKitty && m.renderer != RendererSixel
 	if lockable && m.region.W > 0 && m.region.H > 0 {
@@ -828,102 +822,6 @@ func itemKey(item Item) string {
 func fileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir() && info.Size() > 0
-}
-
-// chooseRenderer resolves the renderer with this priority:
-//  1. config.Preview.Renderer (if set and not "auto")
-//  2. IMAGE_RENDERER env var
-//  3. automatic detection
-func chooseRenderer(cfg *config.PreviewConfig) RendererKind {
-	if cfg != nil {
-		switch cfg.Renderer {
-		case "kitty":
-			if hasKittySupport() {
-				return RendererKitty
-			}
-		case "sixel":
-			if hasSixelSupport() {
-				return RendererSixel
-			}
-		case "imgcat", "iterm", "iterm2":
-			if hasItermSupport() {
-				return RendererIterm
-			}
-		case "ueberzugpp", "ueberzug":
-			if commandExists("ueberzugpp") {
-				return RendererUeberzug
-			}
-		case "none", "off", "false", "disabled":
-			return RendererNone
-		}
-	}
-	return detectRenderer()
-}
-
-func detectRenderer() RendererKind {
-	explicit := strings.ToLower(strings.TrimSpace(os.Getenv("IMAGE_RENDERER")))
-	switch explicit {
-	case "", "auto", "detect", "ueberzugpp":
-		// gotube-v2 prefers kitty or iTerm when detected, even if ueberzugpp is configured.
-	default:
-		if explicit != "" {
-			switch explicit {
-			case "kitty", "kitten", "icat":
-				if hasKittySupport() {
-					return RendererKitty
-				}
-			case "imgcat", "iterm", "iterm2":
-				if hasItermSupport() {
-					return RendererIterm
-				}
-			case "sixel":
-				if hasSixelSupport() {
-					return RendererSixel
-				}
-			case "none", "off", "false":
-				return RendererNone
-			}
-		}
-	}
-
-	if hasKittySupport() {
-		return RendererKitty
-	}
-	if hasItermSupport() {
-		return RendererIterm
-	}
-	// Sixel-capable terminals come after the native graphics protocols but
-	// before the subprocess-based ueberzugpp fallback.
-	if hasSixelSupport() {
-		return RendererSixel
-	}
-	if commandExists("ueberzugpp") {
-		return RendererUeberzug
-	}
-	return RendererNone
-}
-
-func hasKittySupport() bool {
-	term := strings.ToLower(os.Getenv("TERM"))
-	hasKitty := os.Getenv("KITTY_WINDOW_ID") != "" || strings.Contains(term, "kitty")
-	return hasKitty && (commandExists("kitten") || commandExists("icat") || commandExists("kitty"))
-}
-
-func hasItermSupport() bool {
-	return os.Getenv("ITERM_SESSION_ID") != "" && commandExists("imgcat")
-}
-
-func chooseKittyCommand() string {
-	switch {
-	case commandExists("kitten"):
-		return "kitten"
-	case commandExists("icat"):
-		return "icat"
-	case commandExists("kitty"):
-		return "kitty"
-	default:
-		return ""
-	}
 }
 
 func commandExists(name string) bool {

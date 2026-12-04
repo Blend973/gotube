@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"image"
 	"io"
 	"os"
@@ -445,22 +446,22 @@ func (m *Manager) FlushSixel(b *SixelBurst) {
 // the cursor, so this must be emitted together with the payload in a single
 // serialized burst.
 func (m *Manager) gotoPrefix(rect Rect) []byte {
-	if m.ti == nil || rect.X < 0 || rect.Y < 0 {
+	if rect.X < 0 || rect.Y < 0 {
 		return nil
+	}
+	// Positioning must never silently degrade to "wherever the cursor is":
+	// without an explicit move the image lands on top of tcell's output.
+	// Use terminfo when available, otherwise fall back to the ANSI CUP
+	// sequence every terminal that supports these renderers understands.
+	if m.ti == nil {
+		return []byte(fmt.Sprintf("\x1b[%d;%dH", rect.Y+1, rect.X+1))
 	}
 	return []byte(m.ti.TGoto(rect.X, rect.Y))
 }
 
-// UsesSixel reports whether the resolved renderer (config > env > auto) will
-// be the sixel renderer. The TUI uses this to decide whether to spend a
-// startup round-trip querying the terminal cell size.
-func UsesSixel(cfg *config.PreviewConfig) bool {
-	return chooseRenderer(cfg) == RendererSixel
-}
-
 // QueryCellSize asks the terminal for its character cell size in pixels via
-// the DEC "CSI 16 t" request (xterm report-character-cell-size-in-pixels),
-// returning the cell width and height. It must be called before the TUI takes
+// the DEC "CSI 16 t" report-character-cell-size-in-pixels request, returning
+// the cell width and height. It must be called before the TUI takes
 // over the terminal: once tcell's input loop is running it is blocked in a
 // read() that would steal the response, and tcell's parser discards the
 // "CSI 6 ; h ; w t" report. It is a short, bounded call that returns (0,0) if
@@ -489,42 +490,30 @@ const cellSizeQueryTimeout = 500 * time.Millisecond
 // from r. It is separated from QueryCellSize so it can be unit-tested against
 // pipes without touching the real terminal or termios. Returns (0,0) on any
 // failure or timeout.
-func queryCellSizeReport(r io.Reader, w io.Writer, timeout time.Duration) (cellW, cellH int) {
+func queryCellSizeReport(r *os.File, w io.Writer, timeout time.Duration) (cellW, cellH int) {
 	if _, err := io.WriteString(w, "\x1b[16t"); err != nil {
 		return 0, 0
 	}
 
-	// Read the answer. The terminal replies contiguously, ending in 't', so we
-	// stop as soon as we've seen one — but keep the goroutine bounded.
-	resp := make(chan []byte, 1)
-	go func() {
-		var buf []byte
-		tmp := make([]byte, 64)
-		for {
-			n, err := r.Read(tmp)
-			if n > 0 {
-				buf = append(buf, tmp[:n]...)
-				if bytes.Contains(buf, []byte{'t'}) {
-					break
-				}
-			}
-			if err != nil || len(buf) > 256 {
-				break
-			}
-		}
-		resp <- buf
-	}()
-
-	select {
-	case buf := <-resp:
-		w, h, ok := parseCellSizeReport(buf)
-		if ok {
-			return w, h
-		}
-	case <-time.After(timeout):
+	// Stop at the first 't' terminator or a small cap. readTerminalReply uses
+	// poll(2) without a goroutine, so a terminal that never answers cannot
+	// leave a reader behind to steal tcell's input.
+	buf, ok := readTerminalReply(int(r.Fd()), timeout, func(b []byte) bool {
+		return bytes.Contains(b, []byte{'t'}) || len(b) >= cellSizeMaxBytes
+	})
+	if !ok {
+		return 0, 0
 	}
-	return 0, 0
+	cellW, cellH, ok = parseCellSizeReport(buf)
+	if !ok {
+		return 0, 0
+	}
+	return cellW, cellH
 }
+
+// cellSizeMaxBytes caps the "CSI 16 t" reply; the report is short, and a
+// terminal that streams must not keep the startup query alive.
+const cellSizeMaxBytes = 256
 
 // parseCellSizeReport parses the answer to "CSI 16 t", which is
 // "ESC [ 6 ; cellheight ; cellwidth t". Returns cell width and height.
@@ -554,8 +543,8 @@ func parseCellSizeReport(buf []byte) (cellW, cellH int, ok bool) {
 // resolveCellPixels returns the terminal cell pixel dimensions used to size a
 // sixel image from a cell-based rect. Priority: explicit config
 // (cell_width/cell_height) > detected value from QueryCellSize > a conservative
-// 8x16 default (common for foot, wezterm, xterm). Getting this right is what
-// makes the image occupy exactly the pane's cell rect instead of overflowing.
+// 8x16 default. Getting this right is what makes the image occupy exactly the
+// pane's cell rect instead of overflowing.
 func resolveCellPixels(cfg *config.PreviewConfig, detectedW, detectedH int) (cellW, cellH int) {
 	cellW, cellH = 8, 16
 	if cfg != nil {
@@ -574,32 +563,4 @@ func resolveCellPixels(cfg *config.PreviewConfig, detectedW, detectedH int) (cel
 		cellH = detectedH
 	}
 	return cellW, cellH
-}
-
-// hasSixelSupport reports whether the current terminal advertises Sixel
-// support. This is deliberately conservative heuristic detection based on
-// well-known Sixel-capable terminal names; the reliable path is explicit
-// configuration (preview.renderer = "sixel"), and this auto-detection is a
-// convenience fallback.
-func hasSixelSupport() bool {
-	term := strings.ToLower(strings.TrimSpace(os.Getenv("TERM")))
-	if term == "" {
-		return false
-	}
-	known := []string{
-		"foot", "mlterm", "wezterm", "contour", "notcurses",
-		"st-256color", // st with the sixel patch
-		"yaft", "aterm",
-	}
-	for _, name := range known {
-		if strings.Contains(term, name) {
-			return true
-		}
-	}
-	// xterm-family terminals with Sixel enabled, and Windows Terminal
-	// (1.22+) which gained Sixel support.
-	if strings.Contains(term, "xterm") || strings.Contains(term, "windows-terminal") {
-		return os.Getenv("WT_SESSION") != "" || os.Getenv("XTERM_VERSION") != ""
-	}
-	return false
 }

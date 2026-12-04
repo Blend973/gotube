@@ -8,6 +8,7 @@ import (
 	_ "image/jpeg" // registered image decoders for the thumbnail cache
 	_ "image/png"  // registered image decoders for the thumbnail cache
 	"io"
+	"math"
 	"os"
 
 	"golang.org/x/image/draw"
@@ -99,9 +100,27 @@ func fitImage(src image.Image, maxW, maxH int) image.Image {
 	}
 
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-	// Bilinear is the fast path for preview downscales. Catmull-Rom is
-	// sharper but several times slower, and at preview sizes the extra
-	// sharpness is imperceptible — decode + encode dominate the render.
-	draw.BiLinear.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
+	// Lanczos-3 scaling, matching kitten icat (imaging.Lanczos): sharp
+	// downscale without the blur of bilinear or the slight ringing trade-off
+	// of Catmull-Rom. kitty renders images cell-quantized with a bilinear
+	// shader, so the source must be scaled sharply here to stay crisp.
+	lanczos3.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
 	return dst
+}
+
+// lanczos3 is a Lanczos kernel with a=3 (Lanczos-3), the same filter kitten
+// icat uses for resampling. x/image/draw has no built-in Lanczos.
+var lanczos3 = &draw.Kernel{
+	Support: 3,
+	At: func(x float64) float64 {
+		x = math.Abs(x)
+		if x == 0 {
+			return 1
+		}
+		if x >= 3 {
+			return 0
+		}
+		// sinc(x) * sinc(x/3)
+		return 3 * math.Sin(math.Pi*x) * math.Sin(math.Pi*x/3) / (math.Pi * math.Pi * x * x)
+	},
 }
