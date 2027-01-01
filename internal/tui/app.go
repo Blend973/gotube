@@ -519,6 +519,15 @@ func (a *App) render() {
 		a.renderHelp()
 	}
 
+	// tcell relies on its cell buffer to decide which cells to repaint. For
+	// complex scripts (e.g. Bengali spacing vowel signs), uniseg's grapheme
+	// width is 2 cells while modern terminals draw the cluster in 1 cell, so
+	// tcell's notion of physical cursor/column position drifts from the
+	// terminal's. Incremental repaints then write at stale columns and leave
+	// duplicated words on unchanged rows until the row's style changes.
+	// Forcing a full repaint of every cell outside the graphics preview pane
+	// keeps the terminal in sync with the cell buffer on every frame.
+	a.invalidateOutsidePreview()
 	a.screen.Show()
 
 	if (a.model.state == stateResults || a.model.state == stateFormats || a.model.state == stateHelp) && a.preview != nil && a.preview.Supported() {
@@ -1016,6 +1025,34 @@ func dialogRect(totalW, totalH, maxW, maxH int) (boxX, boxY, boxW, boxH int) {
 	}
 
 	return boxX, boxY, boxW, boxH
+}
+
+// invalidateOutsidePreview marks every cell outside the thumbnail pane dirty
+// so the next Show repaints them using absolute cursor positioning. The
+// preview pane is excluded so sixel images rendered directly to the TTY are
+// not erased by a repaint of the text cells underneath them.
+func (a *App) invalidateOutsidePreview() {
+	s, ok := a.screen.(interface {
+		GetCells() *tcell.CellBuffer
+		Lock()
+		Unlock()
+	})
+	if !ok {
+		return
+	}
+	s.Lock()
+	defer s.Unlock()
+	cells := s.GetCells()
+	w, h := a.model.width, a.model.height
+	rect := a.previewRect
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if x >= rect.X && x < rect.X+rect.W && y >= rect.Y && y < rect.Y+rect.H {
+				continue
+			}
+			cells.SetDirty(x, y, true)
+		}
+	}
 }
 
 func (a *App) drawText(x, y int, text string, fg, bg tcell.Color, bold bool) {

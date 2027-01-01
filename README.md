@@ -37,9 +37,7 @@ go install ./cmd/gotube
 
 ## Pre-built Binaries
 
-Pre-built binaries for macOS (Intel and Apple Silicon) and Linux (amd64) are available in the repository root:
-- `gotube-darwin-amd64`
-- `gotube-darwin-arm64`
+Pre-built binaries for Linux (amd64) are available in the repository root:
 - `gotube-linux-amd64`
 
 Download the appropriate binary, make it executable (`chmod +x`), and run it directly. You can also find these binaries in the [GitHub Releases](https://github.com/Blend973/gotube/releases) page.
@@ -97,8 +95,8 @@ gotube can be configured via a JSON config file. On first run, a default config 
 | `preview.enabled` | bool | `true` | Show/hide the thumbnail preview pane. |
 | `preview.cache_dir` | string | `""` | Override the thumbnail cache location. Empty uses `$XDG_CACHE_HOME/gotube/preview_images`. |
 | `preview.cache_max_age` | int | `24` | Hours before cached thumbnails are cleaned up. Set to `0` to disable cleanup. |
-| `preview.cell_width` | int | `0` | Terminal cell width in pixels used to size a sixel image (`0` = auto-detect from the terminal, defaulting to `8`). |
-| `preview.cell_height` | int | `0` | Terminal cell height in pixels used to size a sixel image (`0` = auto-detect from the terminal, defaulting to `16`). |
+| `preview.cell_width` | int | `0` | Terminal cell width in pixels used to size terminal graphics (`0` = auto-detect from the terminal, defaulting to `8`). |
+| `preview.cell_height` | int | `0` | Terminal cell height in pixels used to size terminal graphics (`0` = auto-detect from the terminal, defaulting to `16`). |
 | `preview.sixel_dither` | bool | `false` | Enable Floyd–Steinberg dithering when encoding sixel images. Smoother gradients at a CPU cost; enable only if you see banding. |
 
 ## Key Bindings
@@ -115,6 +113,16 @@ gotube can be configured via a JSON config file. On first run, a default config 
 | `?` | Toggle help |
 | `q` or `Ctrl+C` | Quit |
 | `Esc` | Return from resolution selector; any key closes help |
+
+### Search editing
+
+| Key | Action |
+|-----|--------|
+| `Ctrl+B` / `Ctrl+←` | Delete word before cursor |
+| `Ctrl+F` / `Ctrl+→` | Delete word after cursor |
+| `←` / `→` | Move cursor by grapheme |
+| `Home` / `End` | Move cursor to start / end |
+| `Backspace` / `Delete` | Delete grapheme before / after cursor |
 
 ## Autoplay Modes
 
@@ -146,7 +154,7 @@ queries is recognised, whether or not gotube has ever heard of it.
 
 Before the TUI starts, gotube sends:
 
-1. `XTGETTCAP` queries for the `sixel` and `kitty` capabilities;
+1. an `XTGETTCAP` query for the `sixel` capability;
 2. the kitty graphics `a=q` query, the protocol's own support check;
 3. a primary device attributes (DA1) request as the sentinel. DA1 attribute
    `4` also indicates sixel support.
@@ -166,7 +174,7 @@ explicit choice overrides detection via the config file or the
 ```
 
 ```bash
-export IMAGE_RENDERER=sixel  # env var fallback (or kitty, icat, ueberzugpp, none)
+export IMAGE_RENDERER=sixel  # env var fallback (or kitty, kitten, icat, sixel, ueberzug, ueberzugpp, none)
 ```
 
 Thumbnails are downloaded once and cached in `~/.cache/gotube/preview_images/` (Linux/macOS) by default. The cache location and max age can be overridden in the config file. Cleanup runs automatically on startup.
@@ -186,6 +194,8 @@ gotube/
 │   ├── preview/          # Thumbnail preview manager
 │   │   ├── manager.go    # Renderer plan wiring, caching, rendering
 │   │   ├── detect.go     # Capability probe + protocol ranking
+│   │   ├── probe_unix.go # poll(2)-based terminal reads (Unix)
+│   │   ├── probe_other.go# Fallback when poll(2) unavailable
 │   │   ├── kitty.go      # Native kitty graphics encoding
 │   │   ├── image.go      # Image decode, WebP sniffing, resize
 │   │   ├── sixel.go      # Sixel renderer, on-disk payload cache, cancellable pipeline
@@ -214,7 +224,7 @@ gotube/
 - **Related mode**: Fetches YouTube mix URL (`/watch?v=ID&list=RDID`) and extracts related videos
 
 ### Thumbnail Preview
-- Detects terminal capabilities from what the terminal advertises: an escape-sequence probe (XTGETTCAP, kitty query, DA1); advertised protocols are ranked kitty > sixel, with ueberzugpp only when none is available. Config and `IMAGE_RENDERER` take precedence
+- Detects terminal capabilities from what the terminal advertises: an escape-sequence probe (XTGETTCAP for sixel, the kitty graphics query, DA1); advertised protocols are ranked kitty > sixel, with ueberzugpp only when none is available. Config and `IMAGE_RENDERER` take precedence
 - Downloads thumbnail images from YouTube and caches them locally (configurable cache dir and max age)
 - Renders thumbnails using the kitty graphics protocol, sixel, or ueberzugpp, all encoded in-process without external helper binaries
 - Prefetches thumbnails for visible videos to improve responsiveness

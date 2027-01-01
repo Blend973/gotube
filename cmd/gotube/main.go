@@ -92,7 +92,7 @@ EXAMPLES:
     gotube                    Start interactive search
     gotube -v                 Show version
 
-For more information, visit: https://github.com/user/gotube
+For more information, visit: https://github.com/Blend973/gotube
 `
 	fmt.Println(help)
 }
